@@ -87,3 +87,39 @@ jobs:
             echo "::error ::Expected ${GOT} to contain ${WANT}"
             exit 1
           fi
+
+      - name: 'Seed poisoned cache entry'
+        shell: 'bash'
+        env:
+          ARCHIVE_NAME: 'ratchet_0.6.0_${{ matrix.name }}_amd64.${{ matrix.ext }}'
+        run: |
+          rm -rf "${RUNNER_TEMP}/setup-binary-archive"
+          mkdir -p "${RUNNER_TEMP}/setup-binary-archive"
+          printf 'poisoned-payload' > "${RUNNER_TEMP}/setup-binary-archive/${ARCHIVE_NAME}"
+
+      - name: 'Save poisoned cache entry'
+        uses: 'actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684' # ratchet:actions/cache/save@v4
+        with:
+          path: '${{ runner.temp }}/setup-binary-archive'
+          key: 'setup-binary-archive-${{ runner.os }}_${{ runner.arch }}_ratchet_poisoned_${{ github.sha }}'
+
+      - name: 'Reject poisoned cache on checksum mismatch'
+        id: 'poisoned_restore'
+        continue-on-error: true
+        uses: './.github/actions/setup-binary' # ratchet:exclude
+        with:
+          install_path: '${{ steps.path.outputs.path }}-poisoned'
+          download_url: 'https://github.com/sethvargo/ratchet/releases/download/v0.6.0/ratchet_0.6.0_${{ matrix.name }}_amd64.${{ matrix.ext }}'
+          checksum: '${{ matrix.checksum }}'
+          cache_key: '${{ runner.os }}_${{ runner.arch }}_ratchet_poisoned_${{ github.sha }}'
+          binary_subpath: 'ratchet'
+
+      - name: 'Assert poisoned cache was rejected'
+        shell: 'bash'
+        env:
+          OUTCOME: '${{ steps.poisoned_restore.outcome }}'
+        run: |
+          if [[ "${OUTCOME}" != "failure" ]]; then
+            echo "::error ::Expected setup-binary to fail on poisoned cache checksum mismatch, got outcome=${OUTCOME}"
+            exit 1
+          fi

@@ -54,6 +54,8 @@ runs:
         DOWNLOAD_URL: '${{ inputs.download_url }}'
         INSTALL_PATH: '${{ inputs.install_path }}'
         BINARY_SUBPATH: '${{ inputs.binary_subpath }}'
+        CACHE_KEY: '${{ inputs.cache_key }}'
+        CHECKSUM: '${{ inputs.checksum }}'
       run: |
         # Validate inputs
         errors=false
@@ -76,18 +78,62 @@ runs:
           echo "::error ::binary_subpath is a required input"
         fi
 
+        if [[ -n "${CACHE_KEY}" && -z "${CHECKSUM}" ]]; then
+          echo "::warning ::cache_key is set without checksum; restored binaries will not be integrity-checked. Provide a checksum or leave cache_key empty in workflows that span trust boundaries."
+        fi
+
         if [ "${errors}" = true ]; then
           exit 1
         fi
 
+    # When both checksum and cache_key are provided for an HTTP(S) artifact,
+    # cache the raw downloaded artifact instead of the extracted install_path so
+    # that go-getter re-verifies `checksum` on every cache restore before
+    # extracting. If checksum is set for a non-HTTP go-getter URL, caching is
+    # disabled rather than restoring an unverified binary.
+    - name: 'Resolve archive cache'
+      id: 'archive-cache'
+      shell: 'bash'
+      env:
+        DOWNLOAD_URL: '${{ inputs.download_url }}'
+        CACHE_KEY: '${{ inputs.cache_key }}'
+        CHECKSUM: '${{ inputs.checksum }}'
+      run: |-
+        RE='^(https?://[^?]+/([^/?]+))(\?.*)?$'
+        if [[ -n "${CACHE_KEY}" && -n "${CHECKSUM}" && "${DOWNLOAD_URL#*://}" != *"//"* && "${DOWNLOAD_URL}" =~ ${RE} ]]; then
+          NAME="$(printf '%b' "${BASH_REMATCH[2]//%/\\x}")"
+          if [[ -n "${NAME}" && "${NAME}" != "." && "${NAME}" != ".." && "${NAME}" != */* && "${NAME}" != *\\* ]]; then
+            ARCHIVE_DIR="${RUNNER_TEMP}/setup-binary-archive"
+            rm -rf "${ARCHIVE_DIR}"
+            {
+              echo "enabled=true"
+              echo "dir=${ARCHIVE_DIR}"
+              echo "url=${BASH_REMATCH[1]}"
+              echo "path=${ARCHIVE_DIR}/${NAME}"
+              echo "query=${BASH_REMATCH[3]}"
+            } >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+        fi
+        echo "enabled=false" >> "${GITHUB_OUTPUT}"
+
     - name: 'Restore cache binary'
       id: 'cache-binary'
       if: |
-        inputs.cache_key != ''
+        inputs.cache_key != '' && inputs.checksum == ''
       uses: 'actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684' # ratchet:actions/cache/restore@v4
       with:
         path: '${{ inputs.install_path }}'
         key: 'setup-binary-${{ inputs.cache_key }}'
+
+    - name: 'Restore cache archive'
+      id: 'cache-archive'
+      if: |
+        steps.archive-cache.outputs.enabled == 'true'
+      uses: 'actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684' # ratchet:actions/cache/restore@v4
+      with:
+        path: '${{ steps.archive-cache.outputs.dir }}'
+        key: 'setup-binary-archive-${{ inputs.cache_key }}'
 
     - name: 'Resolve hashicorp/go-getter'
       id: 'go-getter-release'
@@ -116,7 +162,7 @@ runs:
         fi
 
         INSTALLED=false
-        if [[ -f "${TEMP_DIR}/go-getter" ]]; then
+        if [[ -f "${TEMP_DIR}/go-getter" || -f "${TEMP_DIR}/go-getter.exe" ]]; then
           echo "Skipping, go-getter is already downloaded"
           INSTALLED=true
         fi
@@ -148,10 +194,21 @@ runs:
         # Install hashicorp/go-getter
         if [[ "${INSTALLED}" != "true" ]]; then
           cd "${TEMP_DIR}"
-          unzip go-getter.zip
+          unzip -o go-getter.zip
         fi
 
         echo "path=${TEMP_DIR}" >> "${GITHUB_OUTPUT}"
+
+    # Download the raw artifact into the archive cache directory on cache miss
+    # when verified archive caching is enabled.
+    - name: 'Download archive for verified cache'
+      if: |
+        steps.archive-cache.outputs.enabled == 'true' && steps.cache-archive.outputs.cache-hit != 'true'
+      uses: 'abcxyz/actions/.github/actions/download-release@d8c8e723b4a90310d3b2affcc51c6ab8bd0313fc' # ratchet:abcxyz/actions/.github/actions/download-release@main
+      with:
+        url: '${{ steps.archive-cache.outputs.url }}'
+        path: '${{ steps.archive-cache.outputs.path }}'
+        mirror_lookup: '${{ inputs.release_mirror_lookup }}'
 
     # On GitHub Enterprise Server, fetch github.com release assets through
     # download-release so a copy mirrored onto this instance is used when
@@ -160,7 +217,7 @@ runs:
     - name: 'Resolve download'
       id: 'resolve'
       if: |
-        steps.cache-binary.outputs.cache-hit != 'true'
+        steps.cache-binary.outputs.cache-hit != 'true' && steps.archive-cache.outputs.enabled != 'true'
       shell: 'bash'
       env:
         DOWNLOAD_URL: '${{ inputs.download_url }}'
@@ -183,7 +240,7 @@ runs:
 
     - name: 'Download release asset'
       if: |
-        steps.cache-binary.outputs.cache-hit != 'true' && steps.resolve.outputs.local == 'true'
+        steps.cache-binary.outputs.cache-hit != 'true' && steps.archive-cache.outputs.enabled != 'true' && steps.resolve.outputs.local == 'true'
       uses: 'abcxyz/actions/.github/actions/download-release@d8c8e723b4a90310d3b2affcc51c6ab8bd0313fc' # ratchet:abcxyz/actions/.github/actions/download-release@main
       with:
         url: '${{ steps.resolve.outputs.url }}'
@@ -198,13 +255,25 @@ runs:
         INSTALL_PATH: '${{ inputs.install_path }}'
         DOWNLOAD_URL: '${{ inputs.download_url }}'
         CHECKSUM: '${{ inputs.checksum }}'
+        ARCHIVE_CACHE: '${{ steps.archive-cache.outputs.enabled }}'
+        ARCHIVE_PATH: '${{ steps.archive-cache.outputs.path }}'
+        ARCHIVE_QUERY: '${{ steps.archive-cache.outputs.query }}'
         LOCAL: '${{ steps.resolve.outputs.local }}'
         LOCAL_PATH: '${{ steps.resolve.outputs.path }}'
         LOCAL_QUERY: '${{ steps.resolve.outputs.query }}'
       run: |-
-        # Download binary
-        if [[ "${LOCAL}" == "true" ]]; then
+        # Download binary (or verify + extract cached archive when checksum is set)
+        USE_LOCAL=false
+        if [[ "${ARCHIVE_CACHE}" == "true" ]]; then
+          if [[ ! -f "${ARCHIVE_PATH}" || -L "${ARCHIVE_PATH}" ]]; then
+            echo "::error ::Cached archive '${ARCHIVE_PATH}' is missing or not a regular file"
+            exit 1
+          fi
+          DOWNLOAD_URL="${ARCHIVE_PATH}${ARCHIVE_QUERY}"
+          USE_LOCAL=true
+        elif [[ "${LOCAL}" == "true" ]]; then
           DOWNLOAD_URL="${LOCAL_PATH}${LOCAL_QUERY}"
+          USE_LOCAL=true
         fi
 
         if [[ -n "${CHECKSUM}" ]]; then
@@ -220,7 +289,7 @@ runs:
 
         # go-getter symlinks local non-archive files instead of copying them;
         # replace those links so the cache and later steps see real files.
-        if [[ "${LOCAL}" == "true" ]]; then
+        if [[ "${USE_LOCAL}" == "true" ]]; then
           while IFS= read -r -d '' link; do
             target="$(readlink "${link}")"
             cp "${target}" "${link}.tmp" && mv -f "${link}.tmp" "${link}"
@@ -229,11 +298,19 @@ runs:
 
     - name: 'Save cache binary'
       if: |
-        inputs.cache_key != '' && steps.cache-binary.outputs.cache-hit != 'true'
+        inputs.cache_key != '' && inputs.checksum == '' && steps.cache-binary.outputs.cache-hit != 'true'
       uses: 'actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684' # ratchet:actions/cache/save@v4
       with:
         path: '${{ inputs.install_path }}'
         key: 'setup-binary-${{ inputs.cache_key }}'
+
+    - name: 'Save cache archive'
+      if: |
+        steps.archive-cache.outputs.enabled == 'true' && steps.cache-archive.outputs.cache-hit != 'true'
+      uses: 'actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684' # ratchet:actions/cache/save@v4
+      with:
+        path: '${{ steps.archive-cache.outputs.dir }}'
+        key: 'setup-binary-archive-${{ inputs.cache_key }}'
 
     - name: 'Change to destination subpath'
       if: |
@@ -244,7 +321,7 @@ runs:
         BINARY_SUBPATH: '${{ inputs.binary_subpath }}'
         DESTINATION_SUBPATH: '${{ inputs.destination_subpath }}'
       run: |-
-        mv ${BINARY_SUBPATH} ${DESTINATION_SUBPATH}
+        mv "${BINARY_SUBPATH}" "${DESTINATION_SUBPATH}"
 
     - name: 'Add binary to path'
       if: |
@@ -256,9 +333,9 @@ runs:
         DESTINATION_SUBPATH: '${{ inputs.destination_subpath }}'
       run: |-
         if [[ -n "${DESTINATION_SUBPATH}" ]]; then
-          BINARY_SUBPATH=${DESTINATION_SUBPATH}
+          BINARY_SUBPATH="${DESTINATION_SUBPATH}"
         fi
-        BINARY_DIR=$(dirname ${INSTALL_PATH}/${BINARY_SUBPATH})
+        BINARY_DIR="$(dirname "${INSTALL_PATH}/${BINARY_SUBPATH}")"
         echo "Adding ${BINARY_DIR} to PATH"
         echo "${BINARY_DIR}" >> "${GITHUB_PATH}"
 
@@ -270,6 +347,6 @@ runs:
         DESTINATION_SUBPATH: '${{ inputs.destination_subpath }}'
       run: |-
         if [[ -n "${DESTINATION_SUBPATH}" ]]; then
-          BINARY_SUBPATH=${DESTINATION_SUBPATH}
+          BINARY_SUBPATH="${DESTINATION_SUBPATH}"
         fi
-        chmod +x ${INSTALL_PATH}/${BINARY_SUBPATH}
+        chmod +x "${INSTALL_PATH}/${BINARY_SUBPATH}"
