@@ -20,6 +20,9 @@ on:
       - '.github/actions/setup-binary/**'
       - '.github/workflows/.setup-binary-test.yml'
 
+permissions:
+  contents: 'read'
+
 jobs:
   setup-binary-test:
     strategy:
@@ -121,5 +124,34 @@ jobs:
         run: |
           if [[ "${OUTCOME}" != "failure" ]]; then
             echo "::error ::Expected setup-binary to fail on poisoned cache checksum mismatch, got outcome=${OUTCOME}"
+            exit 1
+          fi
+
+      - name: 'Seed tampered go-getter archive'
+        shell: 'bash'
+        run: |
+          printf 'tampered-go-getter' > "${RUNNER_TEMP}/go-getter-1.7.1.zip"
+
+      - name: 'Reject tampered go-getter archive'
+        id: 'tampered_go_getter'
+        continue-on-error: true
+        uses: './.github/actions/setup-binary' # ratchet:exclude
+        with:
+          install_path: '${{ steps.path.outputs.path }}-tampered-go-getter'
+          download_url: 'https://github.com/sethvargo/ratchet/releases/download/v0.6.0/ratchet_0.6.0_${{ matrix.name }}_amd64.${{ matrix.ext }}'
+          checksum: '${{ matrix.checksum }}'
+          binary_subpath: 'ratchet'
+
+      - name: 'Assert tampered go-getter archive was rejected and removed'
+        shell: 'bash'
+        env:
+          OUTCOME: '${{ steps.tampered_go_getter.outcome }}'
+        run: |
+          if [[ "${OUTCOME}" != "failure" ]]; then
+            echo "::error ::Expected setup-binary to fail on tampered go-getter archive, got outcome=${OUTCOME}"
+            exit 1
+          fi
+          if [[ -e "${RUNNER_TEMP}/go-getter-1.7.1.zip" ]]; then
+            echo "::error ::Expected tampered go-getter archive to be removed on checksum failure"
             exit 1
           fi

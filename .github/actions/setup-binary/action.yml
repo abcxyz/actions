@@ -142,44 +142,51 @@ runs:
       shell: 'bash'
       env:
         GOGETTER_VERSION: '1.7.1'
+        GOGETTER_SHA256_LINUX_AMD64: '605b6125f32097bb67f4c3355ba5eb0ab6342b7f40241251d32cfb2d5bbdb35a'
+        GOGETTER_SHA256_DARWIN_AMD64: '27f64745d0614180c2126efbe861456a3c6b85ece52aee03cc63be6c5ad21e1e'
+        GOGETTER_SHA256_WINDOWS_AMD64: '89f53c661faefe52de361622b64323ceb7e7c2b1bbe69cfcc87804a4e59b0f66'
       run: |-
         # Resolve hashicorp/go-getter
-        if [[ "${RUNNER_OS}" == "Linux" ]]
-        then
-          TEMP_DIR="${RUNNER_TEMP}/go-getter"
+        if [[ "${RUNNER_OS}" == "Linux" ]]; then
           RELEASE_URL="https://github.com/hashicorp/go-getter/releases/download/v${GOGETTER_VERSION}/go-getter_${GOGETTER_VERSION}_linux_amd64.zip"
-        elif [[ "${RUNNER_OS}" == "macOS" ]]
-        then
-          TEMP_DIR="${RUNNER_TEMP}/go-getter"
+          RELEASE_SHA256="${GOGETTER_SHA256_LINUX_AMD64}"
+        elif [[ "${RUNNER_OS}" == "macOS" ]]; then
           RELEASE_URL="https://github.com/hashicorp/go-getter/releases/download/v${GOGETTER_VERSION}/go-getter_${GOGETTER_VERSION}_darwin_amd64.zip"
-        elif [[ "${RUNNER_OS}" == "Windows" ]]
-        then
-          TEMP_DIR="${RUNNER_TEMP}\go-getter"
+          RELEASE_SHA256="${GOGETTER_SHA256_DARWIN_AMD64}"
+        elif [[ "${RUNNER_OS}" == "Windows" ]]; then
           RELEASE_URL="https://github.com/hashicorp/go-getter/releases/download/v${GOGETTER_VERSION}/go-getter_${GOGETTER_VERSION}_windows_amd64.zip"
+          RELEASE_SHA256="${GOGETTER_SHA256_WINDOWS_AMD64}"
         else
           echo "::error ::Unsupported operating system ${RUNNER_OS}"
           exit 1
         fi
 
-        INSTALLED=false
-        if [[ -f "${TEMP_DIR}/go-getter" || -f "${TEMP_DIR}/go-getter.exe" ]]; then
-          echo "Skipping, go-getter is already downloaded"
-          INSTALLED=true
+        RUNNER_TEMP_POSIX="$(cd "${RUNNER_TEMP}" && pwd)"
+        ZIP_PATH="${RUNNER_TEMP_POSIX}/go-getter-${GOGETTER_VERSION}.zip"
+
+        if [[ -L "${ZIP_PATH}" ]]; then
+          rm -f "${ZIP_PATH}"
+        fi
+
+        DOWNLOADED=false
+        if [[ -f "${ZIP_PATH}" ]]; then
+          DOWNLOADED=true
         fi
 
         {
-          echo "path=${TEMP_DIR}"
+          echo "zip_path=${ZIP_PATH}"
           echo "url=${RELEASE_URL}"
-          echo "installed=${INSTALLED}"
+          echo "sha256=${RELEASE_SHA256}"
+          echo "downloaded=${DOWNLOADED}"
         } >> "${GITHUB_OUTPUT}"
 
     - name: 'Download hashicorp/go-getter'
       if: |
-        steps.cache-binary.outputs.cache-hit != 'true' && steps.go-getter-release.outputs.installed != 'true'
+        steps.cache-binary.outputs.cache-hit != 'true' && steps.go-getter-release.outputs.downloaded != 'true'
       uses: 'abcxyz/actions/.github/actions/download-release@d8c8e723b4a90310d3b2affcc51c6ab8bd0313fc' # ratchet:abcxyz/actions/.github/actions/download-release@main
       with:
         url: '${{ steps.go-getter-release.outputs.url }}'
-        path: '${{ steps.go-getter-release.outputs.path }}/go-getter.zip'
+        path: '${{ steps.go-getter-release.outputs.zip_path }}'
         mirror_lookup: '${{ inputs.release_mirror_lookup }}'
 
     - name: 'Install hashicorp/go-getter'
@@ -188,16 +195,35 @@ runs:
         steps.cache-binary.outputs.cache-hit != 'true'
       shell: 'bash'
       env:
-        TEMP_DIR: '${{ steps.go-getter-release.outputs.path }}'
-        INSTALLED: '${{ steps.go-getter-release.outputs.installed }}'
+        ZIP_PATH: '${{ steps.go-getter-release.outputs.zip_path }}'
+        EXPECTED_SHA256: '${{ steps.go-getter-release.outputs.sha256 }}'
       run: |-
-        # Install hashicorp/go-getter
-        if [[ "${INSTALLED}" != "true" ]]; then
-          cd "${TEMP_DIR}"
-          unzip -o go-getter.zip
+        # Verify and extract hashicorp/go-getter into a fresh directory on every call.
+        if [[ ! -f "${ZIP_PATH}" || -L "${ZIP_PATH}" ]]; then
+          echo "::error ::hashicorp/go-getter archive is missing or not a regular file"
+          exit 1
         fi
 
-        echo "path=${TEMP_DIR}" >> "${GITHUB_OUTPUT}"
+        if command -v sha256sum >/dev/null 2>&1; then
+          CHECK_CMD=(sha256sum -c -)
+        elif command -v shasum >/dev/null 2>&1; then
+          CHECK_CMD=(shasum -a 256 -c -)
+        else
+          echo "::error ::Neither sha256sum nor shasum found"
+          exit 1
+        fi
+
+        ZIP_DIR="$(dirname "${ZIP_PATH}")"
+        ZIP_NAME="$(basename "${ZIP_PATH}")"
+        if ! (cd "${ZIP_DIR}" && printf '%s *%s\n' "${EXPECTED_SHA256}" "${ZIP_NAME}" | "${CHECK_CMD[@]}"); then
+          rm -f "${ZIP_PATH}"
+          echo "::error ::hashicorp/go-getter SHA-256 checksum verification failed"
+          exit 1
+        fi
+
+        EXTRACT_DIR="$(mktemp -d "${ZIP_DIR}/go-getter.XXXXXX")"
+        unzip -q -o "${ZIP_PATH}" -d "${EXTRACT_DIR}"
+        echo "path=${EXTRACT_DIR}" >> "${GITHUB_OUTPUT}"
 
     # Download the raw artifact into the archive cache directory on cache miss
     # when verified archive caching is enabled.
