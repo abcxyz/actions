@@ -20,6 +20,9 @@ on:
       - '.github/actions/setup-binary/**'
       - '.github/workflows/.setup-binary-test.yml'
 
+permissions:
+  contents: 'read'
+
 jobs:
   setup-binary-test:
     strategy:
